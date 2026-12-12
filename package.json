@@ -1,0 +1,16 @@
+{
+  "name": "apex40-placement-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-dependency Node 24 + SQLite Millisecond Placement Command Center for 40+ LPA readiness across Striver DSA, Basic ML, Good ML/DL, GenAI/LLMs, WebD, and AI-assisted study planning.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "open": "node server/index.js --open",
+    "dev": "node --watch server/index.js",
+    "test": "node --test tests/verify.mjs"
+  }
+}
