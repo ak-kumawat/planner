@@ -1,7 +1,5 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_SETTINGS,
   SEED_MODULES,
@@ -9,6 +7,7 @@ import {
   SEED_TASKS,
   SEED_TRACKS
 } from './seedData.js';
+import { createSqliteClient } from './sqliteClient.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,13 +16,12 @@ const DATA_DIR = process.env.DATA_DIR
   : path.resolve(__dirname, '..', 'data');
 const DB_PATH = path.join(DATA_DIR, 'apex40.db');
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
+let clientPromise = null;
+let initializedModeKey = null;
 
-export const db = new DatabaseSync(DB_PATH);
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+function getModeKey() {
+  return process.env.TURSO_DATABASE_URL ? `turso:${process.env.TURSO_DATABASE_URL}` : `local:${DB_PATH}`;
+}
 
 export function localDateStr(date = new Date()) {
   const y = date.getFullYear();
@@ -32,8 +30,8 @@ export function localDateStr(date = new Date()) {
   return `${y}-${m}-${d}`;
 }
 
-function initSchema() {
-  db.exec(`
+async function initSchema(db) {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -129,138 +127,194 @@ function initSchema() {
     );
   `);
 
-  const timerCols = db.prepare('PRAGMA table_info(active_timer)').all().map((c) => c.name);
+  const timerCols = (await db.all('PRAGMA table_info(active_timer)')).map((c) => c.name);
   if (!timerCols.includes('last_active_date')) {
-    db.exec('ALTER TABLE active_timer ADD COLUMN last_active_date TEXT;');
+    await db.exec('ALTER TABLE active_timer ADD COLUMN last_active_date TEXT;');
   }
 }
 
-function seedAndMigrate() {
-  const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+async function seedAndMigrate(db) {
+  const existingMods = await db.get('SELECT COUNT(*) AS cnt FROM modules');
+  const targetSetting = await db.get("SELECT value FROM settings WHERE key = 'targetDateIso'");
+
+  if (
+    Number(existingMods?.cnt || 0) >= SEED_MODULES.length &&
+    targetSetting &&
+    targetSetting.value !== '2027-08-01T09:00:00+05:30'
+  ) {
+    return;
+  }
+
+  const stmts = [];
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
-    insertSetting.run(k, String(v));
+    stmts.push({
+      sql: 'INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)',
+      params: [k, String(v)]
+    });
   }
 
-  db.prepare(`
-    UPDATE settings
-    SET value = '2027-07-01T00:00:00+05:30'
-    WHERE key = 'targetDateIso' AND value = '2027-08-01T09:00:00+05:30'
-  `).run();
+  stmts.push({
+    sql: `
+      UPDATE settings
+      SET value = '2027-07-01T00:00:00+05:30'
+      WHERE key = 'targetDateIso' AND value = '2027-08-01T09:00:00+05:30'
+    `,
+    params: []
+  });
 
-  const upsertTrack = db.prepare(`
-    INSERT INTO tracks (id, name, short_name, color, description, weight, sort_order)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      name = excluded.name,
-      short_name = excluded.short_name,
-      color = excluded.color,
-      description = excluded.description,
-      weight = excluded.weight,
-      sort_order = excluded.sort_order
-  `);
   for (const t of SEED_TRACKS) {
-    upsertTrack.run(t.id, t.name, t.shortName, t.color, t.description, t.weight, t.sortOrder);
+    stmts.push({
+      sql: `
+        INSERT INTO tracks (id, name, short_name, color, description, weight, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          short_name = excluded.short_name,
+          color = excluded.color,
+          description = excluded.description,
+          weight = excluded.weight,
+          sort_order = excluded.sort_order
+      `,
+      params: [t.id, t.name, t.shortName, t.color, t.description, t.weight, t.sortOrder]
+    });
   }
 
-  const insertModuleIgnore = db.prepare(`
-    INSERT OR IGNORE INTO modules (
-      id, track_id, sort_order, title, tier, target_hours, description,
-      subtopics_json, interview_prompt, status, logged_ms, notes
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_started', 0, '')
-  `);
-  const refreshUntouchedDsa = db.prepare(`
-    UPDATE modules
-    SET sort_order = ?, title = ?, tier = ?, target_hours = ?, description = ?, subtopics_json = ?, interview_prompt = ?
-    WHERE id = ? AND status = 'not_started' AND logged_ms = 0
-  `);
   for (const m of SEED_MODULES) {
-    insertModuleIgnore.run(
-      m.id,
-      m.trackId,
-      m.sortOrder,
-      m.title,
-      m.tier,
-      m.targetHours,
-      m.description,
-      JSON.stringify(m.subtopics),
-      m.interviewPrompt || ''
-    );
-    if (m.trackId === 'dsa-sys') {
-      refreshUntouchedDsa.run(
+    stmts.push({
+      sql: `
+        INSERT OR IGNORE INTO modules (
+          id, track_id, sort_order, title, tier, target_hours, description,
+          subtopics_json, interview_prompt, status, logged_ms, notes
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_started', 0, '')
+      `,
+      params: [
+        m.id,
+        m.trackId,
         m.sortOrder,
         m.title,
         m.tier,
         m.targetHours,
         m.description,
         JSON.stringify(m.subtopics),
-        m.interviewPrompt || '',
-        m.id
-      );
+        m.interviewPrompt || ''
+      ]
+    });
+    if (m.trackId === 'dsa-sys') {
+      stmts.push({
+        sql: `
+          UPDATE modules
+          SET sort_order = ?, title = ?, tier = ?, target_hours = ?, description = ?, subtopics_json = ?, interview_prompt = ?
+          WHERE id = ? AND status = 'not_started' AND logged_ms = 0
+        `,
+        params: [
+          m.sortOrder,
+          m.title,
+          m.tier,
+          m.targetHours,
+          m.description,
+          JSON.stringify(m.subtopics),
+          m.interviewPrompt || '',
+          m.id
+        ]
+      });
     }
   }
 
-  const projectCount = db.prepare('SELECT COUNT(*) AS cnt FROM projects').get().cnt;
+  const projectCount = Number((await db.get('SELECT COUNT(*) AS cnt FROM projects'))?.cnt || 0);
   if (projectCount === 0) {
-    const insertProject = db.prepare(`
-      INSERT INTO projects (
-        id, title, tracks_json, tier, status, progress, repo_url, demo_url,
-        architecture_notes, checklist_json, logged_ms
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
     for (const p of SEED_PROJECTS) {
-      insertProject.run(
-        p.id,
-        p.title,
-        JSON.stringify(p.tracks),
-        p.tier,
-        p.status,
-        p.progress,
-        p.repoUrl,
-        p.demoUrl,
-        p.architectureNotes,
-        JSON.stringify(p.checklist),
-        p.loggedMs
-      );
+      stmts.push({
+        sql: `
+          INSERT INTO projects (
+            id, title, tracks_json, tier, status, progress, repo_url, demo_url,
+            architecture_notes, checklist_json, logged_ms
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        params: [
+          p.id,
+          p.title,
+          JSON.stringify(p.tracks),
+          p.tier,
+          p.status,
+          p.progress,
+          p.repoUrl,
+          p.demoUrl,
+          p.architectureNotes,
+          JSON.stringify(p.checklist),
+          p.loggedMs
+        ]
+      });
     }
   }
 
-  const taskCount = db.prepare('SELECT COUNT(*) AS cnt FROM tasks').get().cnt;
+  const taskCount = Number((await db.get('SELECT COUNT(*) AS cnt FROM tasks'))?.cnt || 0);
   if (taskCount === 0) {
     const today = localDateStr(new Date());
     const nowIso = new Date().toISOString();
-    const insertTask = db.prepare(`
-      INSERT INTO tasks (
-        id, title, track_id, module_id, planned_minutes, scheduled_date,
-        priority, status, source, created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
     for (const t of SEED_TASKS) {
-      insertTask.run(
-        t.id,
-        t.title,
-        t.trackId,
-        t.moduleId,
-        t.plannedMinutes,
-        today,
-        t.priority,
-        t.status,
-        t.source,
-        nowIso
-      );
+      stmts.push({
+        sql: `
+          INSERT INTO tasks (
+            id, title, track_id, module_id, planned_minutes, scheduled_date,
+            priority, status, source, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        params: [
+          t.id,
+          t.title,
+          t.trackId,
+          t.moduleId,
+          t.plannedMinutes,
+          today,
+          t.priority,
+          t.status,
+          t.source,
+          nowIso
+        ]
+      });
     }
   }
 
-  db.prepare(`
-    INSERT OR IGNORE INTO active_timer (id, is_running, track_id, module_id, started_epoch_ms, accumulated_ms, notes, last_active_date)
-    VALUES (1, 0, 'general', NULL, NULL, 0, '', ?)
-  `).run(localDateStr(new Date()));
+  stmts.push({
+    sql: `
+      INSERT OR IGNORE INTO active_timer (id, is_running, track_id, module_id, started_epoch_ms, accumulated_ms, notes, last_active_date)
+      VALUES (1, 0, 'general', NULL, NULL, 0, '', ?)
+    `,
+    params: [localDateStr(new Date())]
+  });
+
+  await db.batch(stmts);
 }
 
-export function getRawSettings() {
-  const rows = db.prepare('SELECT key, value FROM settings').all();
+export async function getDb() {
+  const modeKey = getModeKey();
+  if (!clientPromise || initializedModeKey !== modeKey) {
+    initializedModeKey = modeKey;
+    clientPromise = (async () => {
+      const db = await createSqliteClient({ dbPath: DB_PATH });
+      await initSchema(db);
+      await seedAndMigrate(db);
+      return db;
+    })().catch((err) => {
+      clientPromise = null;
+      initializedModeKey = null;
+      throw err;
+    });
+  }
+  return clientPromise;
+}
+
+export async function getDbMode() {
+  const db = await getDb();
+  return db.mode;
+}
+
+export async function getRawSettings() {
+  const db = await getDb();
+  const rows = await db.all('SELECT key, value FROM settings');
   const map = { ...DEFAULT_SETTINGS };
   for (const r of rows) {
     map[r.key] = r.value;
@@ -268,8 +322,8 @@ export function getRawSettings() {
   return map;
 }
 
-export function getPublicSettings() {
-  const raw = getRawSettings();
+export async function getPublicSettings() {
+  const raw = await getRawSettings();
   const key = raw.aiApiKey || '';
   const hasApiKey = key.trim().length > 0;
   const maskedApiKey = hasApiKey
@@ -283,24 +337,37 @@ export function getPublicSettings() {
   };
 }
 
-export function updateSettings(patch) {
-  const upsert = db.prepare(`
-    INSERT INTO settings (key, value) VALUES (?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `);
+export async function updateSettings(patch) {
+  const db = await getDb();
+  const stmts = [];
   for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined || v === null) continue;
+    if (v === undefined || v === null || k === 'clearApiKey') continue;
     if (k === 'aiApiKey' && String(v).trim() === '') continue;
-    upsert.run(k, String(v));
+    stmts.push({
+      sql: `
+        INSERT INTO settings (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `,
+      params: [k, String(v)]
+    });
   }
   if (patch.clearApiKey === true) {
-    upsert.run('aiApiKey', '');
+    stmts.push({
+      sql: `
+        INSERT INTO settings (key, value) VALUES ('aiApiKey', '')
+        ON CONFLICT(key) DO UPDATE SET value = ''
+      `,
+      params: []
+    });
+  }
+  if (stmts.length > 0) {
+    await db.batch(stmts);
   }
   return getPublicSettings();
 }
 
-function rolloverStopwatchIfNewDay() {
-  const row = db.prepare('SELECT * FROM active_timer WHERE id = 1').get();
+async function rolloverStopwatchIfNewDay(db) {
+  const row = await db.get('SELECT * FROM active_timer WHERE id = 1');
   if (!row) return;
   const today = localDateStr(new Date());
   const lastDate = row.last_active_date || today;
@@ -316,7 +383,7 @@ function rolloverStopwatchIfNewDay() {
   if (totalElapsed >= 1000) {
     const endDate = new Date(`${lastDate}T23:55:00`);
     const endedAt = Number.isNaN(endDate.getTime()) ? new Date().toISOString() : endDate.toISOString();
-    logSession({
+    await logSession({
       trackId: row.track_id || 'general',
       moduleId: row.module_id || null,
       durationMs: totalElapsed,
@@ -327,49 +394,59 @@ function rolloverStopwatchIfNewDay() {
     });
   }
 
-  db.prepare(`
-    UPDATE active_timer
-    SET is_running = 0, started_epoch_ms = NULL, accumulated_ms = 0, notes = '', last_active_date = ?
-    WHERE id = 1
-  `).run(today);
+  await db.run(
+    `
+      UPDATE active_timer
+      SET is_running = 0, started_epoch_ms = NULL, accumulated_ms = 0, notes = '', last_active_date = ?
+      WHERE id = 1
+    `,
+    [today]
+  );
 }
 
-export function getActiveTimer() {
-  rolloverStopwatchIfNewDay();
-  const row = db.prepare('SELECT * FROM active_timer WHERE id = 1').get();
+export async function getActiveTimer() {
+  const db = await getDb();
+  await rolloverStopwatchIfNewDay(db);
+  const row = await db.get('SELECT * FROM active_timer WHERE id = 1');
   return {
-    isRunning: Boolean(row.is_running),
-    trackId: row.track_id || 'general',
-    moduleId: row.module_id || '',
-    startedEpochMs: row.started_epoch_ms,
-    accumulatedMs: Number(row.accumulated_ms || 0),
-    notes: row.notes || '',
-    lastActiveDate: row.last_active_date || localDateStr(new Date())
+    isRunning: Boolean(row?.is_running),
+    trackId: row?.track_id || 'general',
+    moduleId: row?.module_id || '',
+    startedEpochMs: row?.started_epoch_ms ?? null,
+    accumulatedMs: Number(row?.accumulated_ms || 0),
+    notes: row?.notes || '',
+    lastActiveDate: row?.last_active_date || localDateStr(new Date())
   };
 }
 
-export function updateActiveTimer(next) {
-  const cur = getActiveTimer();
+export async function updateActiveTimer(next) {
+  const db = await getDb();
+  const cur = await getActiveTimer();
   const merged = { ...cur, ...next };
   const today = localDateStr(new Date());
-  db.prepare(`
-    UPDATE active_timer
-    SET is_running = ?, track_id = ?, module_id = ?, started_epoch_ms = ?, accumulated_ms = ?, notes = ?, last_active_date = ?
-    WHERE id = 1
-  `).run(
-    merged.isRunning ? 1 : 0,
-    merged.trackId || 'general',
-    merged.moduleId || null,
-    merged.startedEpochMs ?? null,
-    Math.max(0, Math.round(Number(merged.accumulatedMs || 0))),
-    merged.notes || '',
-    today
+  await db.run(
+    `
+      UPDATE active_timer
+      SET is_running = ?, track_id = ?, module_id = ?, started_epoch_ms = ?, accumulated_ms = ?, notes = ?, last_active_date = ?
+      WHERE id = 1
+    `,
+    [
+      merged.isRunning ? 1 : 0,
+      merged.trackId || 'general',
+      merged.moduleId || null,
+      merged.startedEpochMs ?? null,
+      Math.max(0, Math.round(Number(merged.accumulatedMs || 0))),
+      merged.notes || '',
+      today
+    ]
   );
   return getActiveTimer();
 }
 
-export function getTracks() {
-  return db.prepare('SELECT * FROM tracks ORDER BY sort_order ASC').all().map((t) => ({
+export async function getTracks() {
+  const db = await getDb();
+  const rows = await db.all('SELECT * FROM tracks ORDER BY sort_order ASC');
+  return rows.map((t) => ({
     id: t.id,
     name: t.name,
     shortName: t.short_name,
@@ -380,8 +457,10 @@ export function getTracks() {
   }));
 }
 
-export function getModules() {
-  return db.prepare('SELECT * FROM modules ORDER BY track_id, sort_order ASC').all().map((m) => ({
+export async function getModules() {
+  const db = await getDb();
+  const rows = await db.all('SELECT * FROM modules ORDER BY track_id, sort_order ASC');
+  return rows.map((m) => ({
     id: m.id,
     trackId: m.track_id,
     sortOrder: m.sort_order,
@@ -398,8 +477,9 @@ export function getModules() {
   }));
 }
 
-export function updateModule(id, patch) {
-  const existing = db.prepare('SELECT * FROM modules WHERE id = ?').get(id);
+export async function updateModule(id, patch) {
+  const db = await getDb();
+  const existing = await db.get('SELECT * FROM modules WHERE id = ?', [id]);
   if (!existing) return null;
 
   let subtopics = patch.subtopics ?? JSON.parse(existing.subtopics_json || '[]');
@@ -429,156 +509,223 @@ export function updateModule(id, patch) {
   const tier = patch.tier ?? existing.tier;
   const targetHours = patch.targetHours ?? existing.target_hours;
 
-  db.prepare(`
-    UPDATE modules
-    SET status = ?, completed_at = ?, subtopics_json = ?, notes = ?, logged_ms = ?,
-        title = ?, tier = ?, target_hours = ?
-    WHERE id = ?
-  `).run(status, completedAt, subtopicsJson, notes, loggedMs, title, tier, targetHours, id);
+  await db.run(
+    `
+      UPDATE modules
+      SET status = ?, completed_at = ?, subtopics_json = ?, notes = ?, logged_ms = ?,
+          title = ?, tier = ?, target_hours = ?
+      WHERE id = ?
+    `,
+    [status, completedAt, subtopicsJson, notes, loggedMs, title, tier, targetHours, id]
+  );
 
-  return getModules().find((m) => m.id === id);
+  const mods = await getModules();
+  return mods.find((m) => m.id === id);
 }
 
-export function createModule(payload) {
+export async function createModule(payload) {
+  const db = await getDb();
   const id = `mod-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  const maxOrder = db
-    .prepare('SELECT COALESCE(MAX(sort_order), 0) AS mx FROM modules WHERE track_id = ?')
-    .get(payload.trackId).mx;
+  const row = await db.get(
+    'SELECT COALESCE(MAX(sort_order), 0) AS mx FROM modules WHERE track_id = ?',
+    [payload.trackId]
+  );
+  const maxOrder = Number(row?.mx || 0);
   const subtopics = (payload.subtopics || []).map((label, idx) =>
     typeof label === 'string'
       ? { id: `sub-${idx + 1}`, label, done: false }
       : label
   );
 
-  db.prepare(`
-    INSERT INTO modules (
-      id, track_id, sort_order, title, tier, target_hours, description,
-      subtopics_json, interview_prompt, status, logged_ms, notes
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_started', 0, '')
-  `).run(
-    id,
-    payload.trackId,
-    maxOrder + 1,
-    payload.title,
-    payload.tier || '40lpa',
-    Number(payload.targetHours || 10),
-    payload.description || '',
-    JSON.stringify(subtopics),
-    payload.interviewPrompt || ''
+  await db.run(
+    `
+      INSERT INTO modules (
+        id, track_id, sort_order, title, tier, target_hours, description,
+        subtopics_json, interview_prompt, status, logged_ms, notes
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_started', 0, '')
+    `,
+    [
+      id,
+      payload.trackId,
+      maxOrder + 1,
+      payload.title,
+      payload.tier || '40lpa',
+      Number(payload.targetHours || 10),
+      payload.description || '',
+      JSON.stringify(subtopics),
+      payload.interviewPrompt || ''
+    ]
   );
 
-  return getModules().find((m) => m.id === id);
+  const mods = await getModules();
+  return mods.find((m) => m.id === id);
 }
 
-export function deleteModule(id) {
-  db.prepare('DELETE FROM modules WHERE id = ?').run(id);
+export async function deleteModule(id) {
+  const db = await getDb();
+  await db.run('DELETE FROM modules WHERE id = ?', [id]);
 }
 
-export function getSessions(limit = 100) {
-  return db
-    .prepare('SELECT * FROM sessions ORDER BY ended_at DESC LIMIT ?')
-    .all(limit)
-    .map((s) => ({
-      id: s.id,
-      trackId: s.track_id,
-      moduleId: s.module_id,
-      startedAt: s.started_at,
-      endedAt: s.ended_at,
-      durationMs: Number(s.duration_ms || 0),
-      focusScore: s.focus_score,
-      notes: s.notes || '',
-      source: s.source
-    }));
+export async function getSessions(limit = 100) {
+  const db = await getDb();
+  const rows = await db.all('SELECT * FROM sessions ORDER BY ended_at DESC LIMIT ?', [limit]);
+  return rows.map((s) => ({
+    id: s.id,
+    trackId: s.track_id,
+    moduleId: s.module_id,
+    startedAt: s.started_at,
+    endedAt: s.ended_at,
+    durationMs: Number(s.duration_ms || 0),
+    focusScore: s.focus_score,
+    notes: s.notes || '',
+    source: s.source
+  }));
 }
 
-export function logSession({ trackId, moduleId, durationMs, startedAt, endedAt, focusScore, notes, source }) {
+export async function logSession({ trackId, moduleId, durationMs, startedAt, endedAt, focusScore, notes, source }) {
+  const db = await getDb();
   const cleanDurationMs = Math.max(1000, Math.round(Number(durationMs || 0)));
   const endIso = endedAt || new Date().toISOString();
   const startIso = startedAt || new Date(new Date(endIso).getTime() - cleanDurationMs).toISOString();
   const id = `ses-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
-  db.prepare(`
-    INSERT INTO sessions (id, track_id, module_id, started_at, ended_at, duration_ms, focus_score, notes, source)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    trackId || 'general',
-    moduleId || null,
-    startIso,
-    endIso,
-    cleanDurationMs,
-    Number(focusScore || 5),
-    notes || '',
-    source || 'stopwatch'
-  );
+  const stmts = [
+    {
+      sql: `
+        INSERT INTO sessions (id, track_id, module_id, started_at, ended_at, duration_ms, focus_score, notes, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      params: [
+        id,
+        trackId || 'general',
+        moduleId || null,
+        startIso,
+        endIso,
+        cleanDurationMs,
+        Number(focusScore || 5),
+        notes || '',
+        source || 'stopwatch'
+      ]
+    }
+  ];
 
   if (moduleId) {
-    db.prepare(`
-      UPDATE modules
-      SET logged_ms = logged_ms + ?,
-          status = CASE WHEN status = 'not_started' THEN 'in_progress' ELSE status END
-      WHERE id = ?
-    `).run(cleanDurationMs, moduleId);
+    stmts.push({
+      sql: `
+        UPDATE modules
+        SET logged_ms = logged_ms + ?,
+            status = CASE WHEN status = 'not_started' THEN 'in_progress' ELSE status END
+        WHERE id = ?
+      `,
+      params: [cleanDurationMs, moduleId]
+    });
   }
 
-  return getSessions(1)[0];
+  await db.batch(stmts);
+  const latest = await getSessions(1);
+  return latest[0];
 }
 
-export function deleteSession(id) {
-  const row = db.prepare('SELECT * FROM sessions WHERE id = ?').get(id);
+export async function deleteSession(id) {
+  const db = await getDb();
+  const row = await db.get('SELECT * FROM sessions WHERE id = ?', [id]);
   if (!row) return;
+  const stmts = [];
   if (row.module_id) {
-    db.prepare('UPDATE modules SET logged_ms = MAX(0, logged_ms - ?) WHERE id = ?').run(
-      row.duration_ms,
-      row.module_id
-    );
+    stmts.push({
+      sql: 'UPDATE modules SET logged_ms = MAX(0, logged_ms - ?) WHERE id = ?',
+      params: [row.duration_ms, row.module_id]
+    });
   }
-  db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+  stmts.push({ sql: 'DELETE FROM sessions WHERE id = ?', params: [id] });
+  await db.batch(stmts);
 }
 
-export function getTasks() {
-  return db
-    .prepare("SELECT * FROM tasks ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, scheduled_date DESC, created_at DESC")
-    .all()
-    .map((t) => ({
-      id: t.id,
-      title: t.title,
-      trackId: t.track_id,
-      moduleId: t.module_id,
-      plannedMinutes: t.planned_minutes,
-      scheduledDate: t.scheduled_date,
-      priority: t.priority,
-      status: t.status,
-      source: t.source,
-      createdAt: t.created_at,
-      completedAt: t.completed_at
-    }));
+export async function getTasks() {
+  const db = await getDb();
+  const rows = await db.all(
+    "SELECT * FROM tasks ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, scheduled_date DESC, created_at DESC"
+  );
+  return rows.map((t) => ({
+    id: t.id,
+    title: t.title,
+    trackId: t.track_id,
+    moduleId: t.module_id,
+    plannedMinutes: t.planned_minutes,
+    scheduledDate: t.scheduled_date,
+    priority: t.priority,
+    status: t.status,
+    source: t.source,
+    createdAt: t.created_at,
+    completedAt: t.completed_at
+  }));
 }
 
-export function createTask(payload) {
+export async function createTask(payload) {
+  const db = await getDb();
   const id = `tsk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const nowIso = new Date().toISOString();
   const scheduledDate = payload.scheduledDate || localDateStr(new Date());
-  db.prepare(`
-    INSERT INTO tasks (id, title, track_id, module_id, planned_minutes, scheduled_date, priority, status, source, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-  `).run(
-    id,
-    payload.title,
-    payload.trackId || 'genai-llm',
-    payload.moduleId || null,
-    Number(payload.plannedMinutes || 45),
-    scheduledDate,
-    payload.priority || 'medium',
-    payload.source || 'manual',
-    nowIso
+  await db.run(
+    `
+      INSERT INTO tasks (id, title, track_id, module_id, planned_minutes, scheduled_date, priority, status, source, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+    `,
+    [
+      id,
+      payload.title,
+      payload.trackId || 'genai-llm',
+      payload.moduleId || null,
+      Number(payload.plannedMinutes || 45),
+      scheduledDate,
+      payload.priority || 'medium',
+      payload.source || 'manual',
+      nowIso
+    ]
   );
-  return getTasks().find((t) => t.id === id);
+  const all = await getTasks();
+  return all.find((t) => t.id === id);
 }
 
-export function updateTask(id, patch) {
-  const cur = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
+export async function createTasksBatch(items) {
+  const db = await getDb();
+  const nowIso = new Date().toISOString();
+  const defaultDate = localDateStr(new Date());
+  const stmts = [];
+  const ids = [];
+
+  for (const it of items) {
+    if (!it || !it.title) continue;
+    const id = `tsk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    ids.push(id);
+    stmts.push({
+      sql: `
+        INSERT INTO tasks (id, title, track_id, module_id, planned_minutes, scheduled_date, priority, status, source, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'ai-plan', ?)
+      `,
+      params: [
+        id,
+        it.title,
+        it.trackId || 'genai-llm',
+        it.moduleId || null,
+        Number(it.plannedMinutes || 60),
+        it.scheduledDate || defaultDate,
+        it.priority || 'medium',
+        nowIso
+      ]
+    });
+  }
+
+  if (stmts.length > 0) await db.batch(stmts);
+  const idSet = new Set(ids);
+  const all = await getTasks();
+  return all.filter((t) => idSet.has(t.id));
+}
+
+export async function updateTask(id, patch) {
+  const db = await getDb();
+  const cur = await db.get('SELECT * FROM tasks WHERE id = ?', [id]);
   if (!cur) return null;
   const status = patch.status ?? cur.status;
   const completedAt =
@@ -587,30 +734,37 @@ export function updateTask(id, patch) {
       : status !== 'done'
         ? null
         : cur.completed_at;
-  db.prepare(`
-    UPDATE tasks
-    SET title = ?, track_id = ?, module_id = ?, planned_minutes = ?, scheduled_date = ?, priority = ?, status = ?, completed_at = ?
-    WHERE id = ?
-  `).run(
-    patch.title ?? cur.title,
-    patch.trackId ?? cur.track_id,
-    patch.moduleId !== undefined ? patch.moduleId : cur.module_id,
-    patch.plannedMinutes ?? cur.planned_minutes,
-    patch.scheduledDate ?? cur.scheduled_date,
-    patch.priority ?? cur.priority,
-    status,
-    completedAt,
-    id
+  await db.run(
+    `
+      UPDATE tasks
+      SET title = ?, track_id = ?, module_id = ?, planned_minutes = ?, scheduled_date = ?, priority = ?, status = ?, completed_at = ?
+      WHERE id = ?
+    `,
+    [
+      patch.title ?? cur.title,
+      patch.trackId ?? cur.track_id,
+      patch.moduleId !== undefined ? patch.moduleId : cur.module_id,
+      patch.plannedMinutes ?? cur.planned_minutes,
+      patch.scheduledDate ?? cur.scheduled_date,
+      patch.priority ?? cur.priority,
+      status,
+      completedAt,
+      id
+    ]
   );
-  return getTasks().find((t) => t.id === id);
+  const all = await getTasks();
+  return all.find((t) => t.id === id);
 }
 
-export function deleteTask(id) {
-  db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+export async function deleteTask(id) {
+  const db = await getDb();
+  await db.run('DELETE FROM tasks WHERE id = ?', [id]);
 }
 
-export function getProjects() {
-  return db.prepare('SELECT * FROM projects').all().map((p) => ({
+export async function getProjects() {
+  const db = await getDb();
+  const rows = await db.all('SELECT * FROM projects');
+  return rows.map((p) => ({
     id: p.id,
     title: p.title,
     tracks: JSON.parse(p.tracks_json || '[]'),
@@ -625,7 +779,8 @@ export function getProjects() {
   }));
 }
 
-export function createProject(payload) {
+export async function createProject(payload) {
+  const db = await getDb();
   const id = `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const checklist = (payload.checklist || []).map((item, idx) =>
     typeof item === 'string'
@@ -635,29 +790,34 @@ export function createProject(payload) {
   const doneCount = checklist.filter((c) => c.done).length;
   const progress = checklist.length > 0 ? Math.round((doneCount / checklist.length) * 100) : 0;
 
-  db.prepare(`
-    INSERT INTO projects (
-      id, title, tracks_json, tier, status, progress, repo_url, demo_url,
-      architecture_notes, checklist_json, logged_ms
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-  `).run(
-    id,
-    payload.title,
-    JSON.stringify(payload.tracks || ['genai-llm', 'webd']),
-    payload.tier || '40lpa',
-    payload.status || 'planned',
-    progress,
-    payload.repoUrl || '',
-    payload.demoUrl || '',
-    payload.architectureNotes || '',
-    JSON.stringify(checklist)
+  await db.run(
+    `
+      INSERT INTO projects (
+        id, title, tracks_json, tier, status, progress, repo_url, demo_url,
+        architecture_notes, checklist_json, logged_ms
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    `,
+    [
+      id,
+      payload.title,
+      JSON.stringify(payload.tracks || ['genai-llm', 'webd']),
+      payload.tier || '40lpa',
+      payload.status || 'planned',
+      progress,
+      payload.repoUrl || '',
+      payload.demoUrl || '',
+      payload.architectureNotes || '',
+      JSON.stringify(checklist)
+    ]
   );
-  return getProjects().find((p) => p.id === id);
+  const all = await getProjects();
+  return all.find((p) => p.id === id);
 }
 
-export function updateProject(id, patch) {
-  const cur = db.prepare('SELECT * FROM projects WHERE id = ?').get(id);
+export async function updateProject(id, patch) {
+  const db = await getDb();
+  const cur = await db.get('SELECT * FROM projects WHERE id = ?', [id]);
   if (!cur) return null;
   const checklist = patch.checklist ?? JSON.parse(cur.checklist_json || '[]');
   const doneCount = checklist.filter((c) => c.done).length;
@@ -669,51 +829,59 @@ export function updateProject(id, patch) {
     patch.status ??
     (computedProgress === 100 ? 'shipped' : computedProgress > 0 ? 'in_progress' : cur.status);
 
-  db.prepare(`
-    UPDATE projects
-    SET title = ?, tracks_json = ?, tier = ?, status = ?, progress = ?,
-        repo_url = ?, demo_url = ?, architecture_notes = ?, checklist_json = ?, logged_ms = ?
-    WHERE id = ?
-  `).run(
-    patch.title ?? cur.title,
-    patch.tracks ? JSON.stringify(patch.tracks) : cur.tracks_json,
-    patch.tier ?? cur.tier,
-    nextStatus,
-    patch.progress !== undefined && !patch.checklist ? patch.progress : computedProgress,
-    patch.repoUrl ?? cur.repo_url,
-    patch.demoUrl ?? cur.demo_url,
-    patch.architectureNotes ?? cur.architecture_notes,
-    JSON.stringify(checklist),
-    patch.loggedMs ?? cur.logged_ms,
-    id
+  await db.run(
+    `
+      UPDATE projects
+      SET title = ?, tracks_json = ?, tier = ?, status = ?, progress = ?,
+          repo_url = ?, demo_url = ?, architecture_notes = ?, checklist_json = ?, logged_ms = ?
+      WHERE id = ?
+    `,
+    [
+      patch.title ?? cur.title,
+      patch.tracks ? JSON.stringify(patch.tracks) : cur.tracks_json,
+      patch.tier ?? cur.tier,
+      nextStatus,
+      patch.progress !== undefined && !patch.checklist ? patch.progress : computedProgress,
+      patch.repoUrl ?? cur.repo_url,
+      patch.demoUrl ?? cur.demo_url,
+      patch.architectureNotes ?? cur.architecture_notes,
+      JSON.stringify(checklist),
+      patch.loggedMs ?? cur.logged_ms,
+      id
+    ]
   );
-  return getProjects().find((p) => p.id === id);
+  const all = await getProjects();
+  return all.find((p) => p.id === id);
 }
 
-export function saveAiPlan({ prompt, horizon, provider, summary, items, rawMarkdown }) {
+export async function saveAiPlan({ prompt, horizon, provider, summary, items, rawMarkdown }) {
+  const db = await getDb();
   const id = `plan-${Date.now().toString(36)}`;
   const createdAt = new Date().toISOString();
-  db.prepare(`
-    INSERT INTO ai_plans (id, prompt, horizon, provider, summary, items_json, raw_markdown, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(id, prompt, horizon, provider, summary, JSON.stringify(items || []), rawMarkdown, createdAt);
-  return getAiPlans(1)[0];
+  await db.run(
+    `
+      INSERT INTO ai_plans (id, prompt, horizon, provider, summary, items_json, raw_markdown, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    [id, prompt, horizon, provider, summary, JSON.stringify(items || []), rawMarkdown, createdAt]
+  );
+  const plans = await getAiPlans(1);
+  return plans[0];
 }
 
-export function getAiPlans(limit = 15) {
-  return db
-    .prepare('SELECT * FROM ai_plans ORDER BY created_at DESC LIMIT ?')
-    .all(limit)
-    .map((p) => ({
-      id: p.id,
-      prompt: p.prompt,
-      horizon: p.horizon,
-      provider: p.provider,
-      summary: p.summary,
-      items: JSON.parse(p.items_json || '[]'),
-      rawMarkdown: p.raw_markdown,
-      createdAt: p.created_at
-    }));
+export async function getAiPlans(limit = 15) {
+  const db = await getDb();
+  const rows = await db.all('SELECT * FROM ai_plans ORDER BY created_at DESC LIMIT ?', [limit]);
+  return rows.map((p) => ({
+    id: p.id,
+    prompt: p.prompt,
+    horizon: p.horizon,
+    provider: p.provider,
+    summary: p.summary,
+    items: JSON.parse(p.items_json || '[]'),
+    rawMarkdown: p.raw_markdown,
+    createdAt: p.created_at
+  }));
 }
 
 export function computeAnalytics(tracks, modules, sessions, projects, settings, activeTimer = null) {
@@ -856,15 +1024,20 @@ export function computeAnalytics(tracks, modules, sessions, projects, settings, 
   };
 }
 
-export function getFullState() {
-  const settings = getPublicSettings();
-  const tracks = getTracks();
-  const modules = getModules();
-  const sessions = getSessions(500);
-  const tasks = getTasks();
-  const projects = getProjects();
-  const aiPlans = getAiPlans(15);
-  const activeTimer = getActiveTimer();
+export async function getFullState() {
+  const [settings, tracks, modules, sessions, tasks, projects, aiPlans, activeTimer, dbMode] =
+    await Promise.all([
+      getPublicSettings(),
+      getTracks(),
+      getModules(),
+      getSessions(500),
+      getTasks(),
+      getProjects(),
+      getAiPlans(15),
+      getActiveTimer(),
+      getDbMode()
+    ]);
+
   const analytics = computeAnalytics(tracks, modules, sessions, projects, settings, activeTimer);
 
   return {
@@ -877,9 +1050,7 @@ export function getFullState() {
     aiPlans,
     activeTimer,
     analytics,
+    dbMode,
     serverNowMs: Date.now()
   };
 }
-
-initSchema();
-seedAndMigrate();

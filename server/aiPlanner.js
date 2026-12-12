@@ -14,13 +14,15 @@ function formatHours(ms) {
   return (Number(ms || 0) / 3600000).toFixed(2);
 }
 
-function buildContextSnapshot() {
-  const settings = getRawSettings();
-  const tracks = getTracks();
-  const modules = getModules();
-  const sessions = getSessions(300);
-  const projects = getProjects();
-  const tasks = getTasks();
+async function buildContextSnapshot() {
+  const [settings, tracks, modules, sessions, projects, tasks] = await Promise.all([
+    getRawSettings(),
+    getTracks(),
+    getModules(),
+    getSessions(300),
+    getProjects(),
+    getTasks()
+  ]);
   const analytics = computeAnalytics(tracks, modules, sessions, projects, settings);
 
   const targetMs = new Date(settings.targetDateIso).getTime();
@@ -96,8 +98,8 @@ function pickPriorityModules(snapshot, focusTracks = [], limit = 5) {
   return picked;
 }
 
-function generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride }) {
-  const snapshot = buildContextSnapshot();
+async function generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride }) {
+  const snapshot = await buildContextSnapshot();
   const { analytics, remainingDays, settings, projects } = snapshot;
   const dailyHours = Number(dailyHoursOverride || settings.dailyTargetHours || 6);
   const targetLpa = settings.targetPackageLpa || '45';
@@ -412,7 +414,7 @@ export async function generatePlacementPlan({
   focusTracks = [],
   dailyHoursOverride = null
 }) {
-  const snapshot = buildContextSnapshot();
+  const snapshot = await buildContextSnapshot();
   const { settings } = snapshot;
   const provider = settings.aiProvider || 'smart';
 
@@ -426,7 +428,7 @@ export async function generatePlacementPlan({
   if (provider === 'gemini') {
     if (!resolvedGeminiKey) {
       notice = 'No Gemini API key configured yet — generated using Built-in Smart Placement Engine. Add your key in Settings to use live Gemini.';
-      parsed = generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
+      parsed = await generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
     } else {
       try {
         const promptText = buildRemotePrompt(snapshot, { userPrompt, horizon, focusTracks, dailyHoursOverride });
@@ -434,13 +436,13 @@ export async function generatePlacementPlan({
         usedProvider = `gemini:${settings.aiModel || 'gemini-2.5-flash'}`;
       } catch (err) {
         notice = `Gemini API request failed (${err.message}). Fell back to Built-in Smart Engine.`;
-        parsed = generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
+        parsed = await generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
       }
     }
   } else if (provider === 'openai') {
     if (!resolvedOpenAiKey && !settings.aiBaseUrl) {
       notice = 'No OpenAI-compatible API key configured — generated using Built-in Smart Placement Engine.';
-      parsed = generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
+      parsed = await generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
     } else {
       try {
         const promptText = buildRemotePrompt(snapshot, { userPrompt, horizon, focusTracks, dailyHoursOverride });
@@ -453,11 +455,11 @@ export async function generatePlacementPlan({
         usedProvider = `openai:${settings.aiModel || 'gpt-4o-mini'}`;
       } catch (err) {
         notice = `OpenAI-compatible request failed (${err.message}). Fell back to Built-in Smart Engine.`;
-        parsed = generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
+        parsed = await generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
       }
     }
   } else {
-    parsed = generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
+    parsed = await generateSmartLocalPlan({ userPrompt, horizon, focusTracks, dailyHoursOverride });
     usedProvider = 'smart-local-engine';
   }
 
@@ -474,7 +476,7 @@ export async function generatePlacementPlan({
       }))
     : [];
 
-  const saved = saveAiPlan({
+  const saved = await saveAiPlan({
     prompt: userPrompt || `[${horizon.toUpperCase()}] Placement Plan`,
     horizon,
     provider: usedProvider,

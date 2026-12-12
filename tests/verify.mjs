@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -16,6 +18,7 @@ for (const ext of ['', '-wal', '-shm']) {
 
 const { createAppServer } = await import('../server/index.js');
 const { localDateStr } = await import('../server/db.js');
+const { default: vercelHandler } = await import('../api/index.js');
 const { buildForwardHeatmapCells } = await import('../public/js/heatmap.js');
 
 let server;
@@ -224,4 +227,150 @@ test('builds forward heatmap starting today and ending at July 1, 2027 target', 
   assert.equal(result.cells[result.cells.length - 1].key, '2027-07-01');
   assert.equal(result.cells[result.cells.length - 1].isTarget, true);
   assert.ok(result.weekCount >= 28);
+});
+
+test('works via Vercel api/index.js entrypoint + Turso /v2/pipeline HTTP database', async () => {
+  const memDb = new DatabaseSync(':memory:');
+  memDb.exec('PRAGMA foreign_keys = ON;');
+
+  const toTursoResultCell = (val) => {
+    if (val === null || val === undefined) return { type: 'null' };
+    if (typeof val === 'number') {
+      return Number.isInteger(val)
+        ? { type: 'integer', value: String(val) }
+        : { type: 'float', value: val };
+    }
+    return { type: 'text', value: String(val) };
+  };
+
+  const fromTursoArg = (arg) => {
+    if (!arg || arg.type === 'null') return null;
+    if (arg.type === 'integer' || arg.type === 'float') return Number(arg.value);
+    return arg.value ?? null;
+  };
+
+  const tursoServer = http.createServer((req, res) => {
+    if (req.method !== 'POST' || req.url !== '/v2/pipeline') {
+      res.writeHead(404);
+      return res.end('Not found');
+    }
+    if (req.headers.authorization !== 'Bearer test-turso-token') {
+      res.writeHead(401);
+      return res.end('Unauthorized');
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const results = [];
+        for (const item of body.requests || []) {
+          if (item.type === 'close') {
+            results.push({ type: 'ok', response: { type: 'close' } });
+            continue;
+          }
+          const sql = item.stmt?.sql || '';
+          const params = (item.stmt?.args || []).map(fromTursoArg);
+          const stmt = memDb.prepare(sql);
+          const firstWord = sql.trim().split(/\s+/)[0]?.toUpperCase() || '';
+          if (firstWord === 'SELECT' || firstWord === 'PRAGMA') {
+            const rows = stmt.all(...params);
+            const colNames = rows.length > 0 ? Object.keys(rows[0]) : [];
+            results.push({
+              type: 'ok',
+              response: {
+                type: 'execute',
+                result: {
+                  cols: colNames.map((name) => ({ name })),
+                  rows: rows.map((r) => colNames.map((name) => toTursoResultCell(r[name]))),
+                  affected_row_count: 0,
+                  last_insert_rowid: null
+                }
+              }
+            });
+          } else {
+            const info = stmt.run(...params);
+            results.push({
+              type: 'ok',
+              response: {
+                type: 'execute',
+                result: {
+                  cols: [],
+                  rows: [],
+                  affected_row_count: Number(info?.changes || 0),
+                  last_insert_rowid: info?.lastInsertRowid ?? null
+                }
+              }
+            });
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ results }));
+      } catch (err) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ results: [{ type: 'error', error: { message: err.message } }] }));
+      }
+    });
+  });
+
+  const vercelServer = http.createServer((req, res) => vercelHandler(req, res));
+
+  await new Promise((resolve) => tursoServer.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => vercelServer.listen(0, '127.0.0.1', resolve));
+
+  const tursoPort = tursoServer.address().port;
+  const vercelUrl = `http://127.0.0.1:${vercelServer.address().port}`;
+
+  process.env.TURSO_DATABASE_URL = `http://127.0.0.1:${tursoPort}`;
+  process.env.TURSO_AUTH_TOKEN = 'test-turso-token';
+
+  try {
+    const healthRes = await fetch(`${vercelUrl}/api/index?route=health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.dbMode, 'turso');
+
+    const stateRes = await fetch(`${vercelUrl}/api/index?route=state`);
+    assert.equal(stateRes.status, 200);
+    const stateJson = await stateRes.json();
+    assert.ok(stateJson.modules.length >= 56);
+
+    const sessionRes = await fetch(`${vercelUrl}/api/index?route=sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        trackId: 'genai-llm',
+        durationMs: 3600000,
+        focusScore: 5,
+        notes: 'Turso pipeline test',
+        source: 'stopwatch'
+      })
+    });
+    assert.equal(sessionRes.status, 201);
+    const sessionJson = await sessionRes.json();
+    assert.equal(sessionJson.session.trackId, 'genai-llm');
+    assert.equal(sessionJson.fullState.dbMode, 'turso');
+    assert.ok(sessionJson.fullState.analytics.totalLoggedMs >= 3600000);
+
+    const batchRes = await fetch(`${vercelUrl}/api/index?route=tasks/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          { title: 'Build RAG verifier', trackId: 'genai-llm', plannedMinutes: 90 },
+          { title: 'Practice DP on Trees', trackId: 'dsa-striver', plannedMinutes: 60 }
+        ]
+      })
+    });
+    assert.equal(batchRes.status, 201);
+    const batchJson = await batchRes.json();
+    assert.equal(batchJson.created.length, 2);
+  } finally {
+    delete process.env.TURSO_DATABASE_URL;
+    delete process.env.TURSO_AUTH_TOKEN;
+    await new Promise((resolve) => vercelServer.close(resolve));
+    await new Promise((resolve) => tursoServer.close(resolve));
+    memDb.close();
+  }
 });
