@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: apex40-placement-tracker
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATA_DIR
+        value: /data
+      - key: ACCESS_PASSCODE
+        sync: false
+    disk:
+      name: apex40-sqlite-data
+      mountPath: /data
+      sizeGB: 1
