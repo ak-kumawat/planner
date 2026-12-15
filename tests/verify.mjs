@@ -20,6 +20,7 @@ const { createAppServer } = await import('../server/index.js');
 const { localDateStr } = await import('../server/db.js');
 const { default: vercelHandler } = await import('../api/index.js');
 const { buildForwardHeatmapCells } = await import('../public/js/heatmap.js');
+const { computeAdjustedTimer } = await import('../public/js/chrono.js');
 
 let server;
 let baseUrl;
@@ -227,6 +228,65 @@ test('builds forward heatmap starting today and ending at July 1, 2027 target', 
   assert.equal(result.cells[result.cells.length - 1].key, '2027-07-01');
   assert.equal(result.cells[result.cells.length - 1].isTarget, true);
   assert.ok(result.weekCount >= 28);
+});
+
+test('supports editing stopwatch time with add, subtract, clamping, and exact set + API persistence', async () => {
+  const t0 = 1_760_000_000_000;
+  const paused = { isRunning: false, trackId: 'general', accumulatedMs: 1_800_000, startedEpochMs: null };
+
+  // Add 15 minutes while paused
+  const added = computeAdjustedTimer(paused, { deltaMs: 900_000 }, t0);
+  assert.equal(added.previousMs, 1_800_000);
+  assert.equal(added.nextMs, 2_700_000);
+  assert.equal(added.timer.isRunning, false);
+  assert.equal(added.timer.accumulatedMs, 2_700_000);
+
+  // Subtract 20 minutes while running cleanly re-anchors startedEpochMs = now
+  const running = { isRunning: true, trackId: 'general', accumulatedMs: 600_000, startedEpochMs: t0 };
+  const nowAfter15m = t0 + 900_000;
+  const subtractedRunning = computeAdjustedTimer(running, { deltaMs: -1_200_000 }, nowAfter15m);
+  assert.equal(subtractedRunning.previousMs, 1_500_000);
+  assert.equal(subtractedRunning.nextMs, 300_000);
+  assert.equal(subtractedRunning.timer.isRunning, true);
+  assert.equal(subtractedRunning.timer.startedEpochMs, nowAfter15m);
+
+  // Clamp cleanly at 0 when subtracting more than elapsed
+  const clamped = computeAdjustedTimer(paused, { deltaMs: -3_600_000 }, t0);
+  assert.equal(clamped.nextMs, 0);
+  assert.equal(clamped.timer.accumulatedMs, 0);
+
+  // Set exact clock time (01:30:00 = 5,400,000 ms)
+  const exact = computeAdjustedTimer(paused, { targetMs: 5_400_000 }, t0);
+  assert.equal(exact.nextMs, 5_400_000);
+
+  // Verify HTTP API persistence via PUT /api/timer & GET /api/state
+  try {
+    const putAdd = await fetch(`${baseUrl}/api/timer`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(exact.timer)
+    });
+    assert.equal(putAdd.status, 200);
+    const stateAfterAdd = await (await fetch(`${baseUrl}/api/state`)).json();
+    assert.equal(stateAfterAdd.activeTimer.accumulatedMs, 5_400_000);
+    assert.ok(stateAfterAdd.analytics.todayLoggedMs >= 5_400_000);
+
+    const reduced = computeAdjustedTimer(stateAfterAdd.activeTimer, { deltaMs: -3_600_000 }, t0);
+    const putSub = await fetch(`${baseUrl}/api/timer`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reduced.timer)
+    });
+    assert.equal(putSub.status, 200);
+    const stateAfterSub = await (await fetch(`${baseUrl}/api/state`)).json();
+    assert.equal(stateAfterSub.activeTimer.accumulatedMs, 1_800_000);
+  } finally {
+    await fetch(`${baseUrl}/api/timer`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isRunning: false, accumulatedMs: 0, startedEpochMs: null, notes: '' })
+    });
+  }
 });
 
 test('works via Vercel api/index.js entrypoint + Turso /v2/pipeline HTTP database', async () => {

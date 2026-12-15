@@ -209,6 +209,22 @@ export function renderDashboardView(state, chrono) {
             ${icon('rotate', 14)} Reset
           </button>
         </div>
+
+        <div class="stopwatch-adjust-row">
+          <span class="stopwatch-adjust-label">Edit / Adjust Time:</span>
+          <button class="btn btn-danger btn-xs" data-action="sw-adjust" data-delta-ms="-1800000" ${chrono.computeElapsed() === 0 ? 'disabled' : ''} title="Subtract 30 minutes">-30m</button>
+          <button class="btn btn-danger btn-xs" data-action="sw-adjust" data-delta-ms="-900000" ${chrono.computeElapsed() === 0 ? 'disabled' : ''} title="Subtract 15 minutes">-15m</button>
+          <button class="btn btn-danger btn-xs" data-action="sw-adjust" data-delta-ms="-300000" ${chrono.computeElapsed() === 0 ? 'disabled' : ''} title="Subtract 5 minutes">-5m</button>
+          <button class="btn btn-danger btn-xs" data-action="sw-adjust" data-delta-ms="-60000" ${chrono.computeElapsed() === 0 ? 'disabled' : ''} title="Subtract 1 minute">-1m</button>
+          <button class="btn btn-xs" data-action="sw-adjust" data-delta-ms="60000" title="Add 1 minute">+1m</button>
+          <button class="btn btn-xs" data-action="sw-adjust" data-delta-ms="300000" title="Add 5 minutes">+5m</button>
+          <button class="btn btn-xs" data-action="sw-adjust" data-delta-ms="900000" title="Add 15 minutes">+15m</button>
+          <button class="btn btn-xs" data-action="sw-adjust" data-delta-ms="1800000" title="Add 30 minutes">+30m</button>
+          <button class="btn btn-xs" data-action="sw-adjust" data-delta-ms="3600000" title="Add 1 hour">+1h</button>
+          <button class="btn btn-cyan btn-xs" data-action="sw-open-edit" title="Edit exact stopwatch time or add/subtract custom time">
+            ${icon('edit', 12)} Edit Watch
+          </button>
+        </div>
       </div>
 
       <div class="card">

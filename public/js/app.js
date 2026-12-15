@@ -56,6 +56,92 @@ function renderModal() {
   if (!ui.modal || !appState) return '';
   const { tracks } = appState;
 
+  if (ui.modal.type === 'edit-stopwatch') {
+    const elapsedMs = chrono.computeElapsed();
+    const totalSec = Math.floor(elapsedMs / 1000);
+    const curHours = Math.floor(totalSec / 3600);
+    const curMinutes = Math.floor((totalSec % 3600) / 60);
+    const curSeconds = totalSec % 60;
+
+    return `
+      <div class="modal-backdrop" data-action="close-modal-backdrop">
+        <div class="modal-panel">
+          <div class="card-header">
+            <h3 class="card-title">${icon('edit', 17)} Edit Personal Study Stopwatch</h3>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="close-modal">✕</button>
+          </div>
+
+          <div class="stopwatch-display" style="margin-bottom:14px;">
+            <div>
+              <div style="font-size:11px; color:var(--text-muted);">CURRENT STOPWATCH</div>
+              <span class="stopwatch-clock mono" style="font-size:28px;" data-chrono="sw-hms">00:00:00</span><span class="stopwatch-ms mono" style="font-size:18px;" data-chrono="sw-ms">.000</span>
+            </div>
+            <div style="text-align:right;">
+              <div style="font-size:11px; color:var(--text-muted);">TODAY STUDIED TOTAL</div>
+              <strong class="mono" style="font-size:15px; color:var(--accent-emerald);" data-chrono="today-live-hrs">
+                ${(appState.analytics.todayLoggedMs / 3600000).toFixed(2)} hrs
+              </strong>
+            </div>
+          </div>
+
+          <form data-form="sw-adjust-form" class="stopwatch-edit-section">
+            <div style="font-size:12px; font-weight:700; color:var(--text-primary); margin-bottom:8px;">
+              1. Add or Subtract Custom Time
+            </div>
+            <div class="field-grid-3">
+              <div class="field">
+                <label>Hours</label>
+                <input class="input mono" type="number" name="hours" min="0" max="24" value="0" />
+              </div>
+              <div class="field">
+                <label>Minutes</label>
+                <input class="input mono" type="number" name="minutes" min="0" max="600" value="15" />
+              </div>
+              <div class="field">
+                <label>Seconds</label>
+                <input class="input mono" type="number" name="seconds" min="0" max="59" value="0" />
+              </div>
+            </div>
+            <div class="controls-row">
+              <button type="submit" class="btn btn-primary btn-sm" data-op="add" style="flex:1;">
+                ${icon('plus', 14)} Add Time
+              </button>
+              <button type="submit" class="btn btn-danger btn-sm" data-op="sub" style="flex:1;">
+                ${icon('minus', 14)} Subtract Time
+              </button>
+            </div>
+          </form>
+
+          <form data-form="sw-set-exact-form" class="stopwatch-edit-section" style="margin-bottom:14px;">
+            <div style="font-size:12px; font-weight:700; color:var(--text-primary); margin-bottom:8px;">
+              2. Set Exact Watch Time (HH : MM : SS)
+            </div>
+            <div class="field-grid-3">
+              <div class="field">
+                <label>Hours</label>
+                <input class="input mono" type="number" name="hours" min="0" max="24" value="${curHours}" required />
+              </div>
+              <div class="field">
+                <label>Minutes</label>
+                <input class="input mono" type="number" name="minutes" min="0" max="59" value="${curMinutes}" required />
+              </div>
+              <div class="field">
+                <label>Seconds</label>
+                <input class="input mono" type="number" name="seconds" min="0" max="59" value="${curSeconds}" required />
+              </div>
+            </div>
+            <div class="controls-row" style="justify-content:space-between;">
+              <button type="button" class="btn btn-sm" data-action="close-modal">Close</button>
+              <button type="submit" class="btn btn-cyan btn-sm">
+                ${icon('check', 14)} Set Exact Watch Time
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
   if (ui.modal.type === 'finish-session') {
     const elapsedMs = ui.modal.elapsedMs || chrono.computeElapsed();
     const hrs = (elapsedMs / 3600000).toFixed(2);
@@ -325,6 +411,9 @@ function renderApp() {
               ? `<button class="btn btn-amber btn-sm" style="flex:1;" data-action="sw-pause">${icon('pause', 12)} Pause</button>`
               : `<button class="btn btn-primary btn-sm" style="flex:1;" data-action="sw-start">${icon('play', 12)} ${chrono.computeElapsed() > 0 ? 'Resume' : 'Start'}</button>`
             }
+            <button class="btn btn-sm" data-action="sw-open-edit" title="Edit / add / subtract stopwatch time">
+              ${icon('edit', 12)}
+            </button>
           </div>
         </div>
       </aside>
@@ -420,6 +509,21 @@ rootEl.addEventListener('click', async (e) => {
       await chrono.reset();
       showToast('Stopwatch reset.');
       await refreshState();
+    } else if (action === 'sw-adjust') {
+      const deltaMs = Number(actionEl.dataset.deltaMs || 0);
+      if (!Number.isFinite(deltaMs) || deltaMs === 0) return;
+      const adj = await chrono.adjustMs(deltaMs);
+      const changedMs = adj.nextMs - adj.previousMs;
+      if (changedMs === 0 && deltaMs < 0) {
+        showToast('Stopwatch is already at 00:00:00.');
+      } else {
+        const absLabel = formatDurationReadable(Math.abs(changedMs));
+        showToast(changedMs >= 0 ? `Added ${absLabel} to watch.` : `Subtracted ${absLabel} from watch.`);
+      }
+      await refreshState();
+    } else if (action === 'sw-open-edit') {
+      ui.modal = { type: 'edit-stopwatch' };
+      renderApp();
     } else if (action === 'sw-finish') {
       const elapsedMs = chrono.computeElapsed();
       if (elapsedMs < 1000) return showToast('Run stopwatch at least 1 second to save.', true);
@@ -668,6 +772,32 @@ rootEl.addEventListener('submit', async (e) => {
       appState = res.fullState;
       showToast('Added to today’s action queue!');
       renderApp();
+    } else if (formName === 'sw-adjust-form') {
+      const op = e.submitter?.dataset?.op === 'sub' ? 'sub' : 'add';
+      const hrs = Math.max(0, Number(fd.get('hours') || 0));
+      const mins = Math.max(0, Number(fd.get('minutes') || 0));
+      const secs = Math.max(0, Number(fd.get('seconds') || 0));
+      const magMs = Math.round((hrs * 3600 + mins * 60 + secs) * 1000);
+      if (magMs < 1000) return showToast('Enter at least 1 second to adjust.', true);
+      const signedDelta = op === 'sub' ? -magMs : magMs;
+      const adj = await chrono.adjustMs(signedDelta);
+      ui.modal = null;
+      const diffMs = adj.nextMs - adj.previousMs;
+      showToast(
+        diffMs >= 0
+          ? `Added ${formatDurationReadable(diffMs)} to personal study watch.`
+          : `Subtracted ${formatDurationReadable(Math.abs(diffMs))} from personal study watch.`
+      );
+      await refreshState();
+    } else if (formName === 'sw-set-exact-form') {
+      const hrs = Math.max(0, Number(fd.get('hours') || 0));
+      const mins = Math.max(0, Math.min(59, Number(fd.get('minutes') || 0)));
+      const secs = Math.max(0, Math.min(59, Number(fd.get('seconds') || 0)));
+      const targetMs = Math.round((hrs * 3600 + mins * 60 + secs) * 1000);
+      await chrono.setElapsedMs(targetMs);
+      ui.modal = null;
+      showToast(`Stopwatch set to ${formatDurationReadable(targetMs)}.`);
+      await refreshState();
     } else if (formName === 'confirm-finish-session') {
       const elapsedMs = ui.modal?.elapsedMs || chrono.computeElapsed();
       const res = await api.logSession({

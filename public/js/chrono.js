@@ -2,6 +2,37 @@ import { api, formatCountdownParts, formatDurationReadable, formatStopwatchParts
 
 const LOCAL_TIMER_KEY = 'apex40_active_timer_v2';
 
+export function computeAdjustedTimer(timer, { deltaMs = 0, targetMs = null } = {}, now = Date.now()) {
+  const base = Number(timer?.accumulatedMs || 0);
+  const runningDelta =
+    timer?.isRunning && timer?.startedEpochMs
+      ? Math.max(0, now - Number(timer.startedEpochMs))
+      : 0;
+  const currentMs = Math.max(0, base + runningDelta);
+
+  const nextMs =
+    targetMs !== null && targetMs !== undefined
+      ? Math.max(0, Math.round(Number(targetMs) || 0))
+      : Math.max(0, Math.round(currentMs + Number(deltaMs || 0)));
+
+  const d = new Date(now);
+  const localDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  return {
+    previousMs: currentMs,
+    nextMs,
+    timer: {
+      isRunning: Boolean(timer?.isRunning),
+      trackId: timer?.trackId || 'general',
+      moduleId: timer?.moduleId || '',
+      startedEpochMs: timer?.isRunning ? now : null,
+      accumulatedMs: nextMs,
+      notes: timer?.notes || '',
+      lastActiveDate: localDate
+    }
+  };
+}
+
 export class ChronoEngine {
   constructor(getStateFn) {
     this.getState = getStateFn;
@@ -74,6 +105,7 @@ export class ChronoEngine {
   }
 
   async syncToServer() {
+    this.lastServerSyncMs = Date.now();
     this.saveLocal();
     try {
       await api.saveTimer(this.timer);
@@ -107,6 +139,22 @@ export class ChronoEngine {
     this.timer.notes = '';
     this.timer.lastActiveDate = this.localDate();
     await this.syncToServer();
+  }
+
+  async adjustMs(deltaMs) {
+    const res = computeAdjustedTimer(this.timer, { deltaMs });
+    this.timer = res.timer;
+    this.updateDom();
+    await this.syncToServer();
+    return res;
+  }
+
+  async setElapsedMs(targetMs) {
+    const res = computeAdjustedTimer(this.timer, { targetMs });
+    this.timer = res.timer;
+    this.updateDom();
+    await this.syncToServer();
+    return res;
   }
 
   async setNotes(notes) {
@@ -193,6 +241,13 @@ export class ChronoEngine {
     if (finishBtn) finishBtn.disabled = elapsedMs < 1000;
     const resetBtn = document.querySelector('[data-action="sw-reset"]');
     if (resetBtn) resetBtn.disabled = elapsedMs === 0 && !this.timer.isRunning;
+    const adjustBtns = document.querySelectorAll('[data-action="sw-adjust"]');
+    for (const btn of adjustBtns) {
+      const delta = Number(btn.dataset.deltaMs || 0);
+      if (delta < 0) {
+        btn.disabled = elapsedMs === 0;
+      }
+    }
 
     const targetIso = state?.settings?.targetDateIso || '2027-07-01T00:00:00+05:30';
     const startIso = state?.settings?.startDateIso || '2026-12-12T00:00:00+05:30';
