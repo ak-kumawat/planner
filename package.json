@@ -1,9 +1,28 @@
 {
   "name": "apex40-placement-tracker",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Zero-dependency Node 24 + SQLite Millisecond Placement Command Center for 40+ LPA readiness across Striver DSA, Basic ML, Good ML/DL, GenAI/LLMs, WebD, and AI-assisted study planning.",
+  "version": "1.1.0",
+  "description": "Zero-dependency Node 24 + SQLite/Turso Millisecond Placement Command Center for 40+ LPA readiness across Striver DSA, Basic ML, Good ML/DL, GenAI/LLMs, WebD, and AI-assisted study planning.",
+  "license": "MIT",
+  "author": "Ajay Kumar Kumawat",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ak-kumawat/planner.git"
+  },
+  "homepage": "https://github.com/ak-kumawat/planner#readme",
+  "keywords": [
+    "placement-tracker",
+    "study-tracker",
+    "stopwatch",
+    "heatmap",
+    "dsa-sheet",
+    "machine-learning",
+    "genai",
+    "sqlite",
+    "turso",
+    "vercel",
+    "nodejs"
+  ],
   "engines": {
     "node": ">=24.0.0"
   },
@@ -11,6 +30,7 @@
     "start": "node server/index.js",
     "open": "node server/index.js --open",
     "dev": "node --watch server/index.js",
+    "lint": "node --check api/index.js server/index.js server/apiHandler.js server/sqliteClient.js server/db.js server/aiPlanner.js server/auth.js server/seedData.js public/js/app.js public/js/api.js public/js/chrono.js public/js/heatmap.js public/js/icons.js public/js/views/dashboard.js public/js/views/curriculum.js public/js/views/planner.js public/js/views/projects.js public/js/views/analytics.js public/js/views/settings.js",
     "test": "node --test tests/verify.mjs"
   }
 }

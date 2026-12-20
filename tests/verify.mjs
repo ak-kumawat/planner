@@ -66,6 +66,7 @@ test('defaults target date to July 1, 2027 and seeds 56 Striver/ML/GenAI/WebD mo
   assert.equal(res.status, 200);
   const state = await res.json();
 
+  assert.equal(state.settings.userName, 'Candidate');
   assert.equal(state.settings.targetDateIso, '2027-07-01T00:00:00+05:30');
   assert.equal(state.tracks.length, 5);
   assert.equal(state.modules.length, 56);

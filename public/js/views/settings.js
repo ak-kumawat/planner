@@ -28,7 +28,7 @@ export function renderSettingsView(state) {
         <div class="field-grid">
           <div class="field">
             <label>Your Name</label>
-            <input class="input" name="userName" value="${escapeHtml(settings.userName || 'Ajay')}" required />
+            <input class="input" name="userName" value="${escapeHtml(settings.userName || 'Candidate')}" required />
           </div>
           <div class="field">
             <label>Target Package (LPA)</label>

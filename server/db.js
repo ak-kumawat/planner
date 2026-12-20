@@ -11,16 +11,18 @@ import { createSqliteClient } from './sqliteClient.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = process.env.DATA_DIR
-  ? path.resolve(process.env.DATA_DIR)
-  : path.resolve(__dirname, '..', 'data');
-const DB_PATH = path.join(DATA_DIR, 'apex40.db');
+function getDbPath() {
+  const dataDir = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.resolve(__dirname, '..', 'data');
+  return path.join(dataDir, 'apex40.db');
+}
 
 let clientPromise = null;
 let initializedModeKey = null;
 
 function getModeKey() {
-  return process.env.TURSO_DATABASE_URL ? `turso:${process.env.TURSO_DATABASE_URL}` : `local:${DB_PATH}`;
+  return process.env.TURSO_DATABASE_URL ? `turso:${process.env.TURSO_DATABASE_URL}` : `local:${getDbPath()}`;
 }
 
 export function localDateStr(date = new Date()) {
@@ -294,7 +296,7 @@ export async function getDb() {
   if (!clientPromise || initializedModeKey !== modeKey) {
     initializedModeKey = modeKey;
     clientPromise = (async () => {
-      const db = await createSqliteClient({ dbPath: DB_PATH });
+      const db = await createSqliteClient({ dbPath: getDbPath() });
       await initSchema(db);
       await seedAndMigrate(db);
       return db;

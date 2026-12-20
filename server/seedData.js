@@ -1,5 +1,5 @@
 export const DEFAULT_SETTINGS = {
-  userName: 'Ajay',
+  userName: 'Candidate',
   targetPackageLpa: '45',
   targetDateIso: '2027-07-01T00:00:00+05:30',
   startDateIso: '2026-12-12T00:00:00+05:30',

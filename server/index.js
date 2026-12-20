@@ -72,12 +72,27 @@ export function createAppServer() {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMain) {
+  const envFile = path.join(ROOT_DIR, '.env');
+  if (typeof process.loadEnvFile === 'function' && fs.existsSync(envFile)) {
+    process.loadEnvFile(envFile);
+  }
+  const port = Number(process.env.PORT || PORT);
+  const host =
+    process.env.HOST ||
+    (process.env.PORT || process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+
   const server = createAppServer();
-  server.listen(PORT, HOST, () => {
-    const url = `http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`;
-    console.log(`APEX 40+ Placement Command Center running at ${url} (host=${HOST})`);
-    if (process.argv.includes('--open') && process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+  server.listen(port, host, () => {
+    const url = `http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`;
+    console.log(`APEX 40+ Placement Command Center running at ${url} (host=${host})`);
+    if (process.argv.includes('--open')) {
+      if (process.platform === 'win32') {
+        spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+      } else if (process.platform === 'darwin') {
+        spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+      } else if (process.platform === 'linux') {
+        spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+      }
     }
   });
 }
